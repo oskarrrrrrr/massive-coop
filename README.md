@@ -1,14 +1,86 @@
-# Massive Co-Op Tic-Tac-Toe
+# Massive Co-op
 
-In this game, each player is automatically assigned to either team O or
-team X. During their turn, players can vote for any legal move, and once
-the voting period ends, the move with the most votes is played. If there
-are no players or no votes, a random move will be made. Grey numbers indicate
-the vote counts, which are either shown after a move is made or continuously
-during the opponent's turn.
+Two crowds play probabilistic tic-tac-toe against each other. When it's the turn of your
+team, everybody in it votes, and the most popular square is picked. Then a die with 20
+sides decides what lands there: your mark, nothing, or the mark of the other team. Every
+square has its own odds. The idea of the game comes from
+[Cameron Sun](https://www.csun.io/2024/06/08/probabilistic-tic-tac-toe.html).
 
-To test the game for multiple players you can open the game in multiple tabs.
+You can also play alone against a bot, look at the statistics and watch the old games.
+
+The first version, with ordinary tic-tac-toe, is on the branch `main`.
 
 ## Running
 
-Run `go mod tidy` and `go run main.go` then go to `localhost:8080`.
+    go run .
+
+Then open <http://localhost:8080>. A player is remembered by a cookie, so to play against
+yourself open another window in the private mode. All the options are in `go run . -help`,
+for example `-turn 5s` makes the turns shorter. With `-static web/static` changes of the
+page are visible after a refresh.
+
+    go test -race ./...
+
+## How it works
+
+- `core` runs a game of a crowd: teams, votes, time and the bot. It doesn't know what game
+  it is. One goroutine owns everything in a room, others only send it requests. A solo game
+  is a room too, with one player and no time limit.
+- `tictactoe` has the rules, and it knows the best moves (`solve.go`).
+- `store` keeps every game, turn and vote in SQLite, and counts the statistics.
+- `web` connects browsers with rooms by websockets. The page in `web/static` has no build
+  step. The server decides everything, also what the die shows. Votes of others aren't even
+  sent to a player who can still vote.
+
+The number of messages is what limits the number of players, because everybody has to know
+how everybody votes. So the votes are summed up and sent at most twice a second.
+
+## Another game
+
+It needs two things, and `Rules` changed in `main.go`:
+
+1. A type with the methods of `core.Rules`, and one with those of `core.Position`. Moves are
+   strings in any notation, so it can be `e2e4`. If a position has also the method of
+   `core.Advisor`, the bot plays well and there are statistics about the best moves.
+2. `web/static/games/<name of the rules>.js` which draws it and exports:
+   - `Board`, a class with `constructor(element, onMove)`, `show(view)` and `close()`. What's
+     in the view is described in the one for tic-tac-toe.
+   - `outcomeTime(length)`: after how much of the time for showing a move its outcome is known
+   - `describe(last, teams)`: what the last move did
+   - `moveName(move)`, `thumbnail(position)` and `kinds` for the history
+   - `explain()`: elements with the rules, and `GAME` in `app.js` is the name of the file
+
+## Putting it online
+
+It's one file, with the page inside, and another one with the database.
+
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o massive-coop .
+
+`/etc/systemd/system/massive-coop.service`:
+
+    [Service]
+    ExecStart=/usr/local/bin/massive-coop -address localhost:8080 -db /var/lib/massive-coop/games.db
+    DynamicUser=yes
+    StateDirectory=massive-coop
+    LimitNOFILE=65536
+    Restart=always
+
+    [Install]
+    WantedBy=multi-user.target
+
+`Caddyfile`:
+
+    example.com {
+        encode
+        reverse_proxy localhost:8080
+    }
+
+- A restart ends the game that is being played, and the players connect again by themselves.
+- One address can have 50 connections and open one new per second (`-max-per-ip`). The
+  address comes from the last `X-Forwarded-For`, which Caddy and nginx (with
+  `$proxy_add_x_forwarded_for`) add. With another proxy in front of them, like Cloudflare,
+  they have to be told to trust it, or all the players will have the same address.
+- To copy the database when it's running: `sqlite3 games.db ".backup copy.db"`
+
+To see how many players a machine can take, start it with `-max-per-ip 0` and run
+`go run ./cmd/loadtest -players 5000`, best from another one.

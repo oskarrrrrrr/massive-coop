@@ -1,2 +1,4 @@
 bin
-main
+*.db
+*.db-shm
+*.db-wal
