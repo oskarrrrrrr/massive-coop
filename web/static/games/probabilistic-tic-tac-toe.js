@@ -24,8 +24,8 @@ export const moveName = move => PLACES[move]
 
 export function describe(last, teams) {
     switch (last.outcome.kind) {
-    case "good": return `It worked, ${teams[last.team]} gets it!`
-    case "bad": return `Bad luck, ${teams[1 - last.team]} gets it!`
+    case "good": return `It worked, ${teams[last.team]} gets ${moveName(last.move)}!`
+    case "bad": return `It backfired, ${teams[1 - last.team]} gets ${moveName(last.move)}!`
     }
     return "Nothing happens"
 }
@@ -102,8 +102,10 @@ export class Board {
         for (const [i, square] of this.squares.entries()) {
             const { good, meh, bad } = view.position.odds[i]
             const canClick = view.canVote && this.isFree(i)
-            const mark = this.isFree(i) ? `${good}% good, ${meh}% nothing, ${bad}% bad` : view.position.cells[i]
-            square.setAttribute("aria-label", `${PLACES[i].slice(4)}: ${mark}`)
+            const label = [this.isFree(i) ? `${good}% good, ${meh}% nothing, ${bad}% bad` : view.position.cells[i]]
+            if (view.votes?.[i]) label.push(`${view.votes[i]} votes`)
+            if (view.myVote === String(i)) label.push("your vote")
+            square.setAttribute("aria-label", `${PLACES[i].slice(4)}: ${label.join(", ")}`)
             square.setAttribute("aria-disabled", !canClick)
             square.style.cursor = canClick ? "pointer" : "default"
         }

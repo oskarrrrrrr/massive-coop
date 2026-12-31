@@ -9,7 +9,7 @@ const load = async path => {
 }
 
 const percent = (part, whole) => whole > 0 ? `${Math.round(part / whole * 100)}%` : "–"
-const number = value => value.toLocaleString()
+const number = value => value.toLocaleString(undefined, value < 100_000 ? {} : { notation: "compact", maximumFractionDigits: 1 })
 const plural = (count, name) => `${number(count)} ${name}${count === 1 ? "" : "s"}`
 
 export class History {
@@ -31,9 +31,9 @@ export class History {
         const [tiles, yours] = this.root.querySelectorAll(".tiles")
 
         tiles.append(
-            tile(number(stats.games), "games"),
-            tile(number(stats.votes), "votes"),
-            tile(number(stats.players), "players"),
+            tile(number(stats.games), stats.games === 1 ? "game" : "games"),
+            tile(number(stats.votes), stats.votes === 1 ? "vote" : "votes"),
+            tile(number(stats.players), stats.players === 1 ? "player" : "players"),
         )
         if (stats.turns > 0) {
             this.root.querySelector(".charts").append(...[
@@ -44,7 +44,7 @@ export class History {
         }
 
         if (you.votes > 0) {
-            yours.append(tile(number(you.votes), "votes"), tile(percent(you.withCrowd, you.votes), "with the crowd"))
+            yours.append(tile(number(you.votes), you.votes === 1 ? "vote" : "votes"), tile(percent(you.withCrowd, you.votes), "with the crowd"))
             if (you.games > 0) yours.append(tile(`${number(you.wins)} of ${number(you.games)}`, "games won"))
             if (you.scoredVotes > 0) yours.append(tile(percent(you.bestVotes, you.scoredVotes), "for the best move"))
         } else {
@@ -237,8 +237,8 @@ export class Replay {
             const best = Object.keys(scores).reduce((a, b) => scores[b] > scores[a] + 1e-6 ? b : a)
             const isBest = scores[move] >= scores[best] - 1e-6
             text.push(...isBest
-                ? [` It was the best move, ${percent(scores[move], 1)} to win.`]
-                : [" The best move was ", element("b", {}, moveName(best)), `: ${percent(scores[best], 1)} to win, not ${percent(scores[move], 1)}.`])
+                ? [` It was the best move, worth ${percent(scores[move], 1)} of a win.`]
+                : [" The best move was ", element("b", {}, moveName(best)), `, worth ${percent(scores[best], 1)} of a win and not ${percent(scores[move], 1)}.`])
         }
         return text
     }

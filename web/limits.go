@@ -92,8 +92,8 @@ func findIP(r *http.Request) netip.Addr {
 		}
 	}
 	if ip.Is6() {
-		// one person usually has the whole /64
-		prefix, _ := ip.WithZone("").Prefix(64)
+		// one home often has the whole /56
+		prefix, _ := ip.WithZone("").Prefix(56)
 		ip = prefix.Addr()
 	}
 	return ip

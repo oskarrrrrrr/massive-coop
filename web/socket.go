@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	pingTime     = 25 * time.Second
-	readTimeout  = 60 * time.Second // there has to be an answer to at least one ping
+	pingTime     = 10 * time.Second // the page waits a bit more than 2 of them, see play.js
+	readTimeout  = 35 * time.Second // there has to be an answer to some of the pings
 	writeTimeout = 10 * time.Second
 	maxMessage   = 256 // bytes, from a player
 
@@ -44,11 +44,10 @@ func (s *Server) serveSolo(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) connect(w http.ResponseWriter, r *http.Request, serve func(conn *websocket.Conn, player string)) {
 	ip := findIP(r)
-	if !s.limits.enter(ip) {
-		http.Error(w, "too many connections from your address", http.StatusTooManyRequests)
-		return
+	allowed := s.limits.enter(ip)
+	if allowed {
+		defer s.limits.leave(ip)
 	}
-	defer s.limits.leave(ip)
 
 	header := http.Header{}
 	player, ok := findPlayer(r)
@@ -63,6 +62,12 @@ func (s *Server) connect(w http.ResponseWriter, r *http.Request, serve func(conn
 		return
 	}
 	defer conn.Close()
+	if !allowed {
+		// The page can't know why it's refused before the websocket is open.
+		reason := websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "Too many players from your network")
+		conn.WriteControl(websocket.CloseMessage, reason, time.Now().Add(writeTimeout))
+		return
+	}
 	serve(conn, player)
 }
 
@@ -112,6 +117,10 @@ func write(conn *websocket.Conn, client *core.Client) {
 		case <-ping.C:
 			conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+			// pings aren't visible for the page, and it has to know that the connection works
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"alive"}`)); err != nil {
 				return
 			}
 		}

@@ -38,7 +38,8 @@ const Draw = -1
 // Advisor is a Position that knows how good the moves are. It's optional. The bot, which
 // plays for a team without players, moves at random when it isn't there.
 type Advisor interface {
-	// Scores are for the team that moves, from 0 for a lost game to 1 for a won one.
+	// Scores are for the team that moves, from 0 for a lost game to 1 for a won one. It
+	// has to be fast, let's say below 50 ms, because everybody waits for it in every turn.
 	Scores() map[string]float64
 }
 

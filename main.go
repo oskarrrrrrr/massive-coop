@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -26,6 +27,10 @@ func main() {
 	maxPerIP := flag.Int("max-per-ip", 50, "connections from one address, 0 for no limit")
 	static := flag.String("static", "", "directory to take the page from, instead of the program itself")
 	flag.Parse()
+	if *turn <= 0 || *reveal <= 0 {
+		fmt.Fprintln(os.Stderr, "The times have to be longer than 0.")
+		os.Exit(2)
+	}
 
 	config := web.Config{
 		Rules: tictactoe.Rules{}, // the only place to change for another game

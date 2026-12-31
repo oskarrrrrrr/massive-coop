@@ -8,6 +8,10 @@ export class Play {
     deadline = 0 // of the phase, in the time of performance.now()
 
     socket
+    isConnected = false // something has come from the socket
+    heardAt = 0 // when it was, or when it started to connect
+    votedAt // when the vote was sent, if the server hasn't confirmed it yet
+    refusal = "" // why the server doesn't want to talk
     retries = 0
     closed = false
 
@@ -21,13 +25,24 @@ export class Play {
         this.crowd = root.querySelector(".crowd")
         this.root = root.querySelector(".board")
         this.connect()
-        this.clock = setInterval(() => this.showTime(), 100)
+        this.clock = setInterval(() => {
+            this.checkConnection()
+            this.showTime()
+        }, 100)
         this.comeBack = () => {
-            // the phone was locked, or there was no network
-            if (!document.hidden && !this.socket && !this.closed) this.connect()
+            // The phone was locked, or there was no network, and the old connection may
+            // only look like it works.
+            if (document.hidden) return
+            if (!this.socket || performance.now() - this.heardAt > PING_TIME * 1.2) this.connect()
         }
         document.addEventListener("visibilitychange", this.comeBack)
         addEventListener("online", this.comeBack)
+        this.wakeUp = () => {
+            if (!this.you?.away || !this.isConnected || document.hidden) return
+            this.you.away = false
+            this.send(0, "") // it isn't a vote, but it's a sign that somebody is here
+        }
+        for (const event of SIGNS_OF_LIFE) addEventListener(event, this.wakeUp)
     }
 
     close() {
@@ -36,7 +51,8 @@ export class Play {
         clearTimeout(this.retry)
         document.removeEventListener("visibilitychange", this.comeBack)
         removeEventListener("online", this.comeBack)
-        this.socket?.close()
+        for (const event of SIGNS_OF_LIFE) removeEventListener(event, this.wakeUp)
+        this.disconnect()
         this.board?.close()
         document.title = TITLE
     }
@@ -44,29 +60,61 @@ export class Play {
     /* connection */
 
     connect() {
-        clearTimeout(this.retry)
+        this.disconnect()
+        this.heardAt = performance.now()
         const socket = new WebSocket(`${location.origin.replace("http", "ws")}/ws/${this.mode}`)
         this.socket = socket
         socket.onmessage = event => {
             if (this.socket === socket) this.receive(JSON.parse(event.data))
         }
-        socket.onclose = () => {
-            if (this.socket !== socket || this.closed) return
-            this.socket = undefined
-            this.show()
-            // Everybody loses the connection when the server restarts, so they shouldn't
-            // come back all at once.
-            const delay = Math.min(500 * 2 ** this.retries++, 10_000)
-            this.retry = setTimeout(() => this.connect(), delay * (0.5 + Math.random()))
+        socket.onclose = event => {
+            if (this.socket !== socket) return
+            this.refusal = event.reason
+            this.reconnect()
         }
     }
 
+    disconnect() {
+        clearTimeout(this.retry)
+        const socket = this.socket
+        this.socket = this.votedAt = undefined // before closing, so it's clear that it's on purpose
+        this.isConnected = false
+        socket?.close()
+    }
+
+    reconnect() {
+        this.disconnect()
+        this.show()
+        // Everybody loses the connection when the server restarts, so they shouldn't come
+        // back all at once.
+        const delay = Math.min(500 * 2 ** this.retries++, 10_000)
+        this.retry = setTimeout(() => this.connect(), delay * (0.5 + Math.random()))
+    }
+
+    // When the network changes, the browser can think for a long time that everything is fine.
+    checkConnection() {
+        if (!this.socket) return
+        const now = performance.now()
+        const limit = this.isConnected ? PING_TIME * 2.5 : ANSWER_TIME * 2
+        if (now - this.heardAt > limit || now - this.votedAt > ANSWER_TIME) this.reconnect()
+    }
+
+    send(turn, move) {
+        this.socket.send(JSON.stringify({ turn, move }))
+    }
+
     async receive(message) {
+        this.heardAt = performance.now()
+        if (message.type === "alive") return
+        this.isConnected = true
         this.retries = 0
+        this.refusal = ""
         switch (message.type) {
         case "you":
             if (this.you && this.you.team !== message.team) this.teamChanged = true
             this.you = message
+            this.votedAt = undefined
+            if (message.turn === 0) return // the state of the new game comes right after it
             break
         case "tally":
             this.tally = message
@@ -76,6 +124,7 @@ export class Play {
                 this.tally = this.tally && { ...this.tally, voted: 0, votes: null }
             }
             this.state = message
+            this.votedAt = undefined // it's too late to confirm it when the turn is over
             this.deadline = performance.now() + message.msLeft
             if (!this.game) {
                 this.game = await import(`./games/${message.rules}.js`)
@@ -89,7 +138,8 @@ export class Play {
 
     vote(move) {
         if (!this.canVote() || !this.state.moves.includes(move)) return
-        this.socket.send(JSON.stringify({ turn: this.state.turn, move }))
+        this.send(this.state.turn, move)
+        this.votedAt = performance.now()
         this.you.vote = move // the server confirms it with the same
         this.you.turn = this.state.turn
         this.show()
@@ -100,14 +150,14 @@ export class Play {
     }
 
     isMyTurn() { return this.state.phase === "voting" && this.state.team === this.you.team }
-    canVote() { return this.socket?.readyState === WebSocket.OPEN && this.isMyTurn() && !this.myVote() }
+    canVote() { return this.isConnected && this.isMyTurn() && !this.myVote() }
 
     /* what's on the page */
 
     show() {
         const { state, you, tally, board } = this
         if (!state || !you || !board) {
-            if (!this.socket && this.retries > 1) this.headline.textContent = "Can't connect, trying again…"
+            if (this.retries > 1) this.headline.textContent = this.refusal || CONNECTION_LOST
             return
         }
         const revealing = state.phase === "reveal"
@@ -165,17 +215,17 @@ export class Play {
 
         const isVoting = state.phase === "voting" && this.mode === "crowd"
         let seconds = ""
-        if (this.socket && isVoting) seconds = `${Math.ceil(left / 1000)} s`
-        if (this.socket && state.phase === "over") seconds = `next game in ${Math.ceil(left / 1000)} s`
+        if (this.isConnected && isVoting) seconds = `${Math.ceil(left / 1000)} s`
+        if (this.isConnected && state.phase === "over") seconds = `next game in ${Math.ceil(left / 1000)} s`
         this.seconds.textContent = seconds
-        this.timer.classList.toggle("none", !this.socket || !isVoting)
+        this.timer.classList.toggle("none", !this.isConnected || !isVoting)
         this.timer.classList.toggle("yours", this.canVote())
         this.timer.style.setProperty("--color", `var(--team-${state.team})`)
         this.timer.firstElementChild.style.transform = `scaleX(${Math.min(1, left / state.msTotal || 0)})`
     }
 
     describe(state, time) {
-        if (!this.socket) return "Connection lost, trying again…"
+        if (!this.isConnected) return this.refusal || CONNECTION_LOST
         const isSolo = this.mode === "solo"
         switch (state.phase) {
         case "voting":
@@ -188,10 +238,13 @@ export class Play {
         case "reveal": {
             const team = state.teams[state.last.team]
             if (time >= this.game.outcomeTime(state.msTotal)) return this.game.describe(state.last, state.teams)
-            if (state.last.by === "chance") return `Nobody in ${team} voted, so it's random…`
-            if (state.last.by === "bot") return `The bot picked for ${team}…`
-            return isSolo ? "You picked…" : `Team ${team} picked…`
+            const move = this.game.moveName(state.last.move)
+            if (state.last.by === "chance") return "No votes, so a random move…"
+            if (state.last.by === "bot") return `The bot picked ${move} for ${team}…`
+            return `${isSolo ? "You" : `Team ${team}`} picked ${move}…`
         }
+        case "waiting":
+            return "Paused, nobody was here"
         case "over":
             if (state.winner < 0) return "It's a draw"
             return state.winner === this.you.team ? "You win!" : "You lose"
@@ -201,3 +254,7 @@ export class Play {
 }
 
 const TITLE = document.title
+const CONNECTION_LOST = "No connection, trying again…"
+const PING_TIME = 10_000 // how often anything comes from the server, see web/socket.go
+const ANSWER_TIME = 5_000 // for the server to confirm a vote
+const SIGNS_OF_LIFE = ["pointermove", "pointerdown", "keydown", "visibilitychange"]

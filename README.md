@@ -35,9 +35,17 @@ page are visible after a refresh.
 The number of messages is what limits the number of players, because everybody has to know
 how everybody votes. So the votes are summed up and sent at most twice a second.
 
+Somebody who misses two turns of the team is away until they touch the page: nobody waits
+for them, and the game stops when everybody is away.
+
+There are no accounts, so with a private window you can be in both teams, or vote a few
+times. The limits for one address only make it harder to do it on a big scale.
+
 ## Another game
 
-It needs two things, and `Rules` changed in `main.go`:
+It needs two things, `Rules` changed in `main.go`, and another title, description and icon in
+`web/static/index.html`. For more than two teams also their colors in `style.css`, like
+`--team-0`.
 
 1. A type with the methods of `core.Rules`, and one with those of `core.Position`. Moves are
    strings in any notation, so it can be `e2e4`. If a position has also the method of
@@ -77,9 +85,24 @@ It's one file, with the page inside, and another one with the database.
 
 - A restart ends the game that is being played, and the players connect again by themselves.
 - One address can have 50 connections and open one new per second (`-max-per-ip`). The
-  address comes from the last `X-Forwarded-For`, which Caddy and nginx (with
-  `$proxy_add_x_forwarded_for`) add. With another proxy in front of them, like Cloudflare,
-  they have to be told to trust it, or all the players will have the same address.
+  address is the last one in `X-Forwarded-For`, which Caddy and nginx (with
+  `$proxy_add_x_forwarded_for`) add. If there's another proxy in front of Caddy, like
+  Cloudflare, that would be the address of the proxy, the same for many players. Then Caddy
+  has to know the addresses of the proxy, and send the one of the player:
+
+      {
+          servers {
+              trusted_proxies static 173.245.48.0/20 103.21.244.0/22 # and the rest of them
+              trusted_proxies_strict # without it the players can make up their addresses
+          }
+      }
+      example.com {
+          encode
+          reverse_proxy localhost:8080 {
+              header_up X-Forwarded-For {client_ip}
+          }
+      }
+
 - To copy the database when it's running: `sqlite3 games.db ".backup copy.db"`
 
 To see how many players a machine can take, start it with `-max-per-ip 0` and run

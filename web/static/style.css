@@ -33,7 +33,7 @@
 }
 
 * { box-sizing: border-box; }
-html { overflow-x: clip; } /* the die comes from outside of the board */
+html, body { overflow-x: clip; } /* the die comes from outside of the board */
 [hidden] { display: none !important; }
 
 body {
@@ -103,7 +103,6 @@ nav a[aria-current] { background: var(--surface); color: var(--text); }
 
 @media (max-width: 23rem) {
     nav a { padding: .35rem .45rem; }
-    .headline { font-size: 1.05rem; }
 }
 
 /* a game */
@@ -129,6 +128,10 @@ nav a[aria-current] { background: var(--surface); color: var(--text); }
 .team.changed { animation: changed .6s; }
 @keyframes changed { 40% { transform: scale(1.25); } }
 .headline { font-size: 1.15rem; font-weight: 600; line-height: 1.25; }
+@media (max-width: 23rem) { /* there's place for 3 lines, so the board doesn't move */
+    .status { min-height: 3.6rem; }
+    .headline { font-size: .95rem; line-height: 1.2; }
+}
 
 .seconds {
     flex: none;
@@ -183,6 +186,21 @@ nav a[aria-current] { background: var(--surface); color: var(--text); }
 .controls .primary { min-width: 5.5rem; }
 .details { min-height: 4.4rem; margin-top: .9rem; text-align: center; color: var(--muted); font-size: .95rem; }
 .details b { color: var(--text); }
+
+/* a phone that lies on its side has the board next to everything else */
+@media (orientation: landscape) and (max-height: 32rem) {
+    body { --board: max(12rem, 100dvh - 5.2rem); }
+    .play {
+        display: grid;
+        grid: auto auto auto 1fr / minmax(0, 1fr) var(--board);
+        column-gap: 1.6rem;
+        width: auto;
+        max-width: 42rem;
+    }
+    .play .board { grid-area: 1 / 2 / -1 / 2; }
+    .status { flex-wrap: wrap; align-content: start; }
+    .seconds { margin-left: 0; }
+}
 
 /* history */
 

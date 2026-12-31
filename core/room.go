@@ -22,7 +22,7 @@ type Config struct {
 type phase string
 
 const (
-	waiting phase = "waiting" // nobody is here, the game is paused
+	waiting phase = "waiting" // nobody plays, the game is paused
 	voting  phase = "voting"
 	reveal  phase = "reveal"
 	over    phase = "over"
@@ -47,12 +47,13 @@ type Room struct {
 	game     int64
 	position Position // nil before the first game
 	turn     int
+	attended bool      // somebody could vote in this turn
 	started  time.Time // the turn
 	moves    []string
 	last     *lastTurn
 
 	players map[string]*player // also those who left during this game
-	online  []int              // in every team
+	online  []int              // in every team, without those who are away
 
 	votes      []Vote
 	tally      map[string]int
@@ -63,8 +64,16 @@ type player struct {
 	id      string
 	team    int
 	vote    string // in this turn
+	missed  int    // turns without a vote, one after another
 	clients map[*Client]bool
 }
+
+// Somebody can leave the page open and go away. Such players still see everything, but
+// nobody waits for their votes, and the bot plays when there's nobody else.
+const awayAfter = 2 // missed turns
+
+func (p *player) isAway() bool   { return p.missed >= awayAfter }
+func (p *player) isOnline() bool { return len(p.clients) > 0 && !p.isAway() }
 
 // Client is one connection, a player can have many.
 type Client struct {
@@ -129,7 +138,8 @@ func (r *Room) Leave(c *Client) {
 	r.do(func() { r.remove(c) })
 }
 
-// Vote ignores votes that aren't allowed, for example those that came too late.
+// Vote ignores votes that aren't allowed, for example those that came too late. But any
+// of them is a sign that the player isn't away.
 func (r *Room) Vote(c *Client, turn int, move string) {
 	r.do(func() { r.vote(c, turn, move) })
 }
@@ -162,10 +172,25 @@ func (r *Room) nextPhase() {
 	}
 }
 
+func (r *Room) pause() {
+	r.phase = waiting
+	r.moves = nil
+	r.broadcast(r.stateMessage()) // for those who are away
+}
+
+func (r *Room) goOn() {
+	if r.position == nil {
+		r.startGame()
+	} else if _, isOver := r.position.Result(); isOver {
+		r.startGame()
+	} else {
+		r.startTurn()
+	}
+}
+
 func (r *Room) startGame() {
-	r.position = nil
 	if r.nobodyOnline() {
-		r.phase = waiting
+		r.pause()
 		return
 	}
 	r.position = r.rules.Start(r.rng)
@@ -185,18 +210,26 @@ func (r *Room) drawTeams() {
 	players := slices.Collect(maps.Values(r.players))
 	r.rng.Shuffle(len(players), func(i, j int) { players[i], players[j] = players[j], players[i] })
 	clear(r.online)
-	first := r.rng.IntN(len(r.online)) // it can get one player more
-	for i, p := range players {
-		p.team = (first + i) % len(r.online)
-		p.vote = ""
-		r.online[p.team]++
-		r.sendYou(p)
+	next := r.rng.IntN(len(r.online))          // it can get one player more
+	for _, away := range []bool{false, true} { // so the teams are equal without those too
+		for _, p := range players {
+			if p.isAway() != away {
+				continue
+			}
+			p.team = next
+			p.vote = ""
+			next = (next + 1) % len(r.online)
+			if p.isOnline() {
+				r.online[p.team]++
+			}
+			r.sendYou(p)
+		}
 	}
 }
 
 func (r *Room) startTurn() {
 	if r.nobodyOnline() {
-		r.phase = waiting
+		r.pause()
 		return
 	}
 	r.phase = voting
@@ -209,8 +242,10 @@ func (r *Room) startTurn() {
 		p.vote = ""
 	}
 	r.started = time.Now()
-	r.setTimer(r.config.Turn)
-	if r.online[r.position.Team()] == 0 {
+	r.attended = r.online[r.position.Team()] > 0
+	if r.attended {
+		r.setTimer(r.config.Turn)
+	} else {
 		r.setTimer(r.config.Hurry) // only the bot will play
 	}
 	r.broadcast(r.stateMessage())
@@ -229,6 +264,7 @@ func (r *Room) endTurn() {
 	}
 	turn.Move, turn.By = r.chooseMove(turn)
 	turn.Position, turn.Outcome = r.position.Play(turn.Move, r.rng)
+	r.countMissed(turn.Team)
 
 	r.position = turn.Position
 	r.last = &lastTurn{Team: turn.Team, Move: turn.Move, By: turn.By, Outcome: turn.Outcome, Votes: r.tally}
@@ -255,8 +291,8 @@ func (r *Room) chooseMove(turn Turn) (string, ChosenBy) {
 	if len(turn.Votes) > 0 {
 		return pickBest(r.moves, r.tally, r.rng), ByVotes
 	}
-	if turn.Online > 0 {
-		// The bot is good, so not voting mustn't be a way to call it.
+	if r.attended {
+		// The bot is good, so neither not voting nor leaving can be a way to call it.
 		return r.moves[r.rng.IntN(len(r.moves))], ByChance
 	}
 	return pickBest(r.moves, turn.Scores, r.rng), ByBot
@@ -298,30 +334,48 @@ func (r *Room) join(id string) *Client {
 		p = &player{id: id, team: r.smallestTeam(), clients: map[*Client]bool{}}
 		r.players[id] = p
 	}
-	if len(p.clients) == 0 {
-		r.online[p.team]++
-		r.tallyStale = true
-		if r.phase == voting && p.team == r.position.Team() && r.length != r.config.Turn {
-			// it was a turn of the bot, but not anymore
-			r.setTimer(r.config.Turn)
-			r.broadcast(r.stateMessage())
-		}
-	}
+	wasOnline := p.isOnline()
+	p.missed = 0
 	c := &Client{player: p, messages: make(chan []byte, maxWaiting)}
 	p.clients[c] = true
 
-	if r.phase == waiting && r.position == nil {
-		r.startGame()
-		return c
-	}
+	// Before the news for everybody, so that the client knows its team.
 	r.send(c, r.youMessage(p))
-	if r.phase == waiting {
-		r.startTurn()
-		return c
+	if p.isOnline() && !wasOnline {
+		r.arrive(p)
 	}
 	r.send(c, r.stateMessage())
-	r.send(c, r.tallyMessage(r.seesVotes(p)))
+	r.send(c, r.tallyMessage(r.phase != voting || r.seesVotes(p)))
 	return c
+}
+
+// arrive is for those who joined or aren't away anymore.
+func (r *Room) arrive(p *player) {
+	r.online[p.team]++
+	r.tallyStale = true
+	if r.phase == waiting {
+		r.goOn()
+	} else if r.phase == voting && p.team == r.position.Team() && !r.attended {
+		// it was a turn of the bot, but not anymore
+		r.attended = true
+		r.setTimer(r.config.Turn)
+		r.broadcast(r.stateMessage())
+	}
+}
+
+func (r *Room) countMissed(team int) {
+	for _, p := range r.players {
+		if p.team != team || !p.isOnline() {
+			continue
+		}
+		if p.vote != "" {
+			p.missed = 0
+		} else if p.missed++; p.isAway() {
+			r.online[team]--
+			r.tallyStale = true
+			r.sendYou(p)
+		}
+	}
 }
 
 func (r *Room) remove(c *Client) {
@@ -329,9 +383,12 @@ func (r *Room) remove(c *Client) {
 	if !p.clients[c] {
 		return
 	}
+	wasOnline := p.isOnline()
 	delete(p.clients, c)
 	close(c.messages)
-	if len(p.clients) == 0 {
+	// The turn doesn't get shorter when the rest of the team has voted, because it can be
+	// somebody who only refreshes the page.
+	if wasOnline && !p.isOnline() {
 		r.online[p.team]--
 		r.tallyStale = true
 	}
@@ -353,6 +410,11 @@ func (r *Room) nobodyOnline() bool { return slices.Max(r.online) == 0 }
 
 func (r *Room) vote(c *Client, turn int, move string) {
 	p := c.player
+	if p.isAway() && p.clients[c] {
+		p.missed = 0
+		r.sendYou(p)
+		r.arrive(p)
+	}
 	if r.phase != voting || turn != r.turn || p.team != r.position.Team() || p.vote != "" || !slices.Contains(r.moves, move) {
 		return
 	}
@@ -378,7 +440,7 @@ func (r *Room) everybodyVoted() bool {
 	}
 	// somebody could vote and leave
 	for _, p := range r.players {
-		if p.team == team && p.vote == "" && len(p.clients) > 0 {
+		if p.team == team && p.vote == "" && p.isOnline() {
 			return false
 		}
 	}
@@ -442,9 +504,10 @@ func (r *Room) youMessage(p *player) []byte {
 	return encode(struct {
 		Type string `json:"type"`
 		Team int    `json:"team"`
-		Turn int    `json:"turn"`
+		Turn int    `json:"turn"` // 0 when the state of a new game comes next
 		Vote string `json:"vote"` // in this turn, "" before voting
-	}{"you", p.team, r.turn, p.vote})
+		Away bool   `json:"away"`
+	}{"you", p.team, r.turn, p.vote, p.isAway()})
 }
 
 func (r *Room) tallyMessage(withVotes bool) []byte {

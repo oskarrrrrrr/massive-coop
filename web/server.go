@@ -51,7 +51,14 @@ func NewServer(config Config, store *store.Store) *Server {
 		limits: newLimits(config.MaxPerIP),
 		mux:    http.NewServeMux(),
 	}
-	s.mux.Handle("GET /", http.FileServerFS(config.Static))
+	files := http.FileServerFS(config.Static)
+	s.mux.Handle("GET /", files)
+	s.mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := findPlayer(r); !ok {
+			http.SetCookie(w, newPlayer(r))
+		}
+		files.ServeHTTP(w, r)
+	})
 	s.mux.HandleFunc("GET /ws/crowd", s.serveCrowd)
 	s.mux.HandleFunc("GET /ws/solo", s.serveSolo)
 	s.mux.HandleFunc("GET /api/stats", cached(s.stats))
@@ -172,21 +179,19 @@ const cacheTime = 5 * time.Second
 func cached(get func(context.Context) (any, error)) http.HandlerFunc {
 	var lock sync.Mutex
 	var value any
+	var err error
 	var expires time.Time
 	return func(w http.ResponseWriter, r *http.Request) {
 		lock.Lock()
-		var err error
 		if time.Now().After(expires) {
 			// not the context of the request, others can be waiting for the same
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			var fresh any
-			if fresh, err = get(ctx); err == nil {
-				value, expires = fresh, time.Now().Add(cacheTime)
-			}
+			value, err = get(ctx)
+			expires = time.Now().Add(cacheTime)
 			cancel()
 		}
-		current := value
+		value, err := value, err
 		lock.Unlock()
-		sendJSON(w, current, err)
+		sendJSON(w, value, err)
 	}
 }

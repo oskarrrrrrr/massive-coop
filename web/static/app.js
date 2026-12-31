@@ -19,7 +19,8 @@ function show() {
     for (const link of document.querySelectorAll("nav a")) {
         const current = link.hash === "#" + page || game && link.hash === "#history"
             || link.hash === "#crowd" && view.mode === "crowd"
-        link.toggleAttribute("aria-current", current)
+        if (current) link.setAttribute("aria-current", "page")
+        else link.removeAttribute("aria-current")
     }
     scrollTo(0, 0)
 }

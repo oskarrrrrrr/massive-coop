@@ -173,6 +173,22 @@ func TestWholeGameIsInTheHistory(t *testing.T) {
 	}
 }
 
+func TestCookieComesWithThePage(t *testing.T) {
+	url := start(t, nil)
+	response, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if cookies := response.Cookies(); len(cookies) != 1 || !cookies[0].HttpOnly {
+		t.Fatalf("got %v", cookies)
+	}
+	c, _ := dial(t, url, "/ws/crowd", http.Header{"Cookie": {response.Cookies()[0].String()}})
+	if c.cookie != "" {
+		t.Error("the player got another one")
+	}
+}
+
 func TestSoloGame(t *testing.T) {
 	url := start(t, nil)
 	c, _ := dial(t, url, "/ws/solo", nil)
@@ -188,7 +204,10 @@ func TestSoloGame(t *testing.T) {
 		t.Errorf("it's another game: %+v %+v, not %+v", you, state, m)
 	}
 	other, _ := dial(t, url, "/ws/solo", nil)
-	if other.read(); other.read().Turn != 1 {
+	for m = (message{}); m.Type != "state"; {
+		m = other.read()
+	}
+	if m.Turn != 1 {
 		t.Error("another player got the same game")
 	}
 	var stats store.Stats
@@ -266,8 +285,9 @@ func TestTooManyConnections(t *testing.T) {
 			t.Fatal("refused too early")
 		}
 	}
-	if c, response := dial(t, url, "/ws/solo", from("1.1.1.1")); c != nil || response.StatusCode != 429 {
-		t.Error("there's no limit")
+	refused, _ := dial(t, url, "/ws/solo", from("1.1.1.1"))
+	if _, _, err := refused.ReadMessage(); !websocket.IsCloseError(err, websocket.ClosePolicyViolation) {
+		t.Errorf("there's no limit: %v", err)
 	}
 	if c, _ := dial(t, url, "/ws/crowd", from("1.1.1.2")); c == nil {
 		t.Error("another address was refused")
@@ -305,7 +325,7 @@ func TestFindIP(t *testing.T) {
 		{"1.2.3.4:5", "6.6.6.6", "1.2.3.4"}, // made up by the player
 		{"127.0.0.1:5", "6.6.6.6, 1.2.3.4", "1.2.3.4"},
 		{"127.0.0.1:5", "", "127.0.0.1"},
-		{"[::1]:5", "2001:db8:1:2:3:4:5:6", "2001:db8:1:2::"},
+		{"[::1]:5", "2001:db8:1:234:3:4:5:6", "2001:db8:1:200::"},
 		{"[::ffff:10.0.0.1]:5", "::ffff:1.2.3.4", "1.2.3.4"},
 		{"127.0.0.1:5", "nonsense", "127.0.0.1"},
 	} {

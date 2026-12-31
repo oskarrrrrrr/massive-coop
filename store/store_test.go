@@ -144,8 +144,8 @@ func TestReplay(t *testing.T) {
 	if len(replay.Turns) != 3 || string(replay.Start) != `{"at":0}` {
 		t.Fatalf("got %+v", replay)
 	}
-	equal(t, replay.Turns[0].Votes, map[string]int{"a": 2, "b": 1, "c": 1})
-	equal(t, replay.Turns[1].Votes, map[string]int{})
+	equal(t, string(replay.Turns[0].Votes), `{"a":2,"b":1,"c":1}`)
+	equal(t, string(replay.Turns[1].Votes), `{}`)
 	equal(t, string(replay.Turns[1].Position), `{"at":2}`)
 	equal(t, replay.Turns[1].By, core.ByBot)
 	for _, id := range []int64{3, 4, 100} { // not finished, another game, none

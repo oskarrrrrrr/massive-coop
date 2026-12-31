@@ -5,12 +5,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
+	"math"
+	"slices"
+	"strings"
 
 	"github.com/oskarrrrrrr/massive-coop/core"
 )
-
-// Only what was played by votes counts in the statistics, without the turns of the bot and
-// those when nobody voted.
 
 type Stats struct {
 	Games   int   `json:"games"` // the finished ones
@@ -18,7 +20,7 @@ type Stats struct {
 	Draws   int   `json:"draws"`
 	Turns   int   `json:"turns"`
 	Votes   int   `json:"votes"`
-	Players int   `json:"players"`
+	Players int   `json:"players"` // who voted for the first time in these games
 
 	// These are only about the turns when the best move was known.
 	ScoredTurns int `json:"scoredTurns"`
@@ -37,53 +39,32 @@ type Luck struct {
 }
 
 func (s *Store) Stats(ctx context.Context, rules string, teams int) (Stats, error) {
-	stats := Stats{Wins: make([]int, teams), Luck: []Luck{}}
-	err := s.db.QueryRowContext(ctx, `
-		SELECT count(*), ifnull(sum(votes), 0), count(scores), ifnull(sum(best_move), 0),
-			ifnull(sum(votes) FILTER (WHERE scores IS NOT NULL), 0), ifnull(sum(best_votes), 0)
-		FROM turns JOIN games ON games.id = game
-		WHERE rules = ? AND chosen_by = 'votes'`, rules,
-	).Scan(&stats.Turns, &stats.Votes, &stats.ScoredTurns, &stats.BestTurns, &stats.ScoredVotes, &stats.BestVotes)
-	if err != nil {
-		return stats, err
+	sums := totals{}
+	err := s.each(ctx, func(rows *sql.Rows) error {
+		var name string
+		var value float64
+		err := rows.Scan(&name, &value)
+		sums[name] = value
+		return err
+	}, "SELECT name, value FROM totals WHERE rules = ?", rules)
+	get := func(name string) int { return int(math.Round(sums[name])) }
+	stats := Stats{
+		Games: get("games"), Draws: get(fmt.Sprint(winsPrefix, core.Draw)), Wins: make([]int, teams),
+		Turns: get("turns"), Votes: get("votes"), Players: get("players"),
+		ScoredTurns: get("scored turns"), BestTurns: get("best turns"),
+		ScoredVotes: get("scored votes"), BestVotes: get("best votes"),
+		Luck: []Luck{},
 	}
-	if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM players").Scan(&stats.Players); err != nil {
-		return stats, err
+	for team := range teams {
+		stats.Wins[team] = get(fmt.Sprint(winsPrefix, team))
 	}
-
-	err = s.each(ctx, func(rows *sql.Rows) error {
-		var winner, count int
-		if err := rows.Scan(&winner, &count); err != nil {
-			return err
+	for _, name := range slices.Sorted(maps.Keys(sums)) {
+		if kind, ok := strings.CutPrefix(name, luckPrefix); ok {
+			stats.Luck = append(stats.Luck, Luck{Kind: kind, Count: get(name), Expected: sums[expectedPrefix+kind]})
 		}
-		stats.Games += count
-		if winner >= 0 && winner < teams {
-			stats.Wins[winner] = count
-		} else {
-			stats.Draws = count
-		}
-		return nil
-	}, "SELECT winner, count(*) FROM games WHERE "+playedByPeople+" GROUP BY winner", rules)
-	if err != nil {
-		return stats, err
 	}
-
-	err = s.each(ctx, func(rows *sql.Rows) error {
-		var luck Luck
-		if err := rows.Scan(&luck.Kind, &luck.Count, &luck.Expected); err != nil {
-			return err
-		}
-		stats.Luck = append(stats.Luck, luck)
-		return nil
-	}, `
-		SELECT odds.key, sum(outcome ->> 'kind' = odds.key), sum(odds.value) / 100.0
-		FROM turns JOIN games ON games.id = game, json_each(outcome, '$.odds') AS odds
-		WHERE rules = ? AND chosen_by = 'votes'
-		GROUP BY odds.key`, rules)
 	return stats, err
 }
-
-const playedByPeople = `rules = ? AND ended_at IS NOT NULL AND EXISTS (SELECT 1 FROM votes WHERE game = games.id)`
 
 type PlayerStats struct {
 	Games       int `json:"games"` // the finished ones
@@ -138,12 +119,9 @@ func (s *Store) LastGames(ctx context.Context, rules string, limit int) ([]Game,
 		games = append(games, game)
 		return nil
 	}, `
-		SELECT id, ended_at, winner,
-			(SELECT max(number) FROM turns WHERE game = games.id),
-			(SELECT sum(votes) FROM turns WHERE game = games.id),
-			(SELECT count(DISTINCT player) FROM votes WHERE game = games.id),
-			(SELECT position FROM turns WHERE game = games.id ORDER BY number DESC LIMIT 1)
-		FROM games WHERE `+playedByPeople+` ORDER BY id DESC LIMIT ?`, rules, limit)
+		SELECT id, games.ended_at, winner, number, games.votes, players, position
+		FROM games JOIN turns ON game = id AND number = (SELECT max(number) FROM turns WHERE game = id)
+		WHERE rules = ? AND games.votes > 0 ORDER BY id DESC LIMIT ?`, rules, limit)
 	return games, err
 }
 
@@ -161,7 +139,7 @@ type ReplayTurn struct {
 	Outcome  json.RawMessage `json:"outcome"`
 	Position json.RawMessage `json:"position"`
 	Scores   json.RawMessage `json:"scores"`
-	Votes    map[string]int  `json:"votes"`
+	Votes    json.RawMessage `json:"votes"` // by moves
 }
 
 var ErrNotFound = errors.New("there's no such finished game")
@@ -180,30 +158,16 @@ func (s *Store) Replay(ctx context.Context, rules string, id int64) (Replay, err
 	replay.Start = json.RawMessage(start)
 
 	err = s.each(ctx, func(rows *sql.Rows) error {
-		var outcome, position, scores string
-		turn := ReplayTurn{Votes: map[string]int{}}
-		if err := rows.Scan(&turn.Team, &turn.Move, &turn.By, &outcome, &position, &scores); err != nil {
+		var outcome, position, scores, tally string
+		var turn ReplayTurn
+		if err := rows.Scan(&turn.Team, &turn.Move, &turn.By, &outcome, &position, &scores, &tally); err != nil {
 			return err
 		}
-		turn.Outcome, turn.Position, turn.Scores = json.RawMessage(outcome), json.RawMessage(position), json.RawMessage(scores)
+		turn.Outcome, turn.Position = json.RawMessage(outcome), json.RawMessage(position)
+		turn.Scores, turn.Votes = json.RawMessage(scores), json.RawMessage(tally)
 		replay.Turns = append(replay.Turns, turn)
 		return nil
-	}, "SELECT team, move, chosen_by, outcome, position, ifnull(scores, 'null') FROM turns WHERE game = ? ORDER BY number", id)
-	if err != nil {
-		return replay, err
-	}
-
-	err = s.each(ctx, func(rows *sql.Rows) error {
-		var turn, count int
-		var move string
-		if err := rows.Scan(&turn, &move, &count); err != nil {
-			return err
-		}
-		if turn >= 1 && turn <= len(replay.Turns) {
-			replay.Turns[turn-1].Votes[move] = count
-		}
-		return nil
-	}, "SELECT turn, move, count(*) FROM votes WHERE game = ? GROUP BY turn, move", id)
+	}, "SELECT team, move, chosen_by, outcome, position, ifnull(scores, 'null'), tally FROM turns WHERE game = ? ORDER BY number", id)
 	return replay, err
 }
 

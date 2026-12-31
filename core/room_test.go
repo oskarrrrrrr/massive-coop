@@ -128,6 +128,7 @@ type message struct {
 	}
 	Winner *int
 	Vote   string
+	Away   bool
 	Online []int
 	Voted  int
 	Votes  map[string]int
@@ -135,6 +136,7 @@ type message struct {
 
 type tester struct {
 	*Client
+	room              *Room
 	t                 *testing.T
 	you, state, tally message
 	left              bool
@@ -142,7 +144,7 @@ type tester struct {
 
 func join(t *testing.T, r *Room, name string) *tester {
 	t.Helper()
-	p := &tester{Client: r.Join(name), t: t}
+	p := &tester{Client: r.Join(name), room: r, t: t}
 	p.read()
 	return p
 }
@@ -172,6 +174,14 @@ func (p *tester) read() {
 		default:
 			return
 		}
+	}
+}
+
+// Does what the page does when somebody who was away moves the mouse.
+func (p *tester) wakeUp() {
+	if p.you.Away {
+		p.room.Vote(p.Client, 0, "")
+		p.read()
 	}
 }
 
@@ -302,6 +312,9 @@ func TestNobodyVotes(t *testing.T) {
 		for range 200 {
 			time.Sleep(13 * time.Second)
 			read(players...)
+			for _, p := range players {
+				p.wakeUp()
+			}
 		}
 		moves := map[string]int{}
 		for _, turn := range m.played() {
@@ -319,7 +332,11 @@ func TestNobodyVotes(t *testing.T) {
 func TestBotPlaysForEmptyTeams(t *testing.T) {
 	inRoom(t, stones{pile: 100, bot: true}, testConfig, func(t *testing.T, r *Room, m *memory) {
 		p := join(t, r, "alone")
-		time.Sleep(60 * time.Second)
+		for range 60 {
+			time.Sleep(time.Second)
+			p.read()
+			p.wakeUp()
+		}
 		for _, turn := range m.played() {
 			if turn.Team == p.you.Team {
 				if turn.By != ByChance {
@@ -446,9 +463,16 @@ func TestPausedWithoutPlayers(t *testing.T) {
 
 func TestSlowClientIsThrownOut(t *testing.T) {
 	inRoom(t, stones{pile: 1000}, testConfig, func(t *testing.T, r *Room, m *memory) {
-		slow := join(t, r, "slow")
-		time.Sleep(10 * time.Minute)
+		slow, other := join(t, r, "slow"), join(t, r, "other")
+		for range 600 {
+			time.Sleep(time.Second)
+			other.read()
+			other.wakeUp()
+		}
 		slow.read()
+		if other.left {
+			t.Error("the other one was thrown out")
+		}
 		if !slow.left {
 			t.Error("it's still here")
 		}
@@ -471,6 +495,95 @@ func TestJoiningDuringATurnOfTheBot(t *testing.T) {
 			if p.state.MsLeft != 10_000 {
 				t.Errorf("%v ms for voting", p.state.MsLeft)
 			}
+		}
+	})
+}
+
+func TestAwayPlayers(t *testing.T) {
+	inRoom(t, stones{pile: 1000, bot: true}, testConfig, func(t *testing.T, r *Room, m *memory) {
+		players := joinAll(t, r)
+		away, active := players[0], players[1]
+		for range 120 {
+			time.Sleep(time.Second)
+			read(players...)
+			players[2].wakeUp()
+			if active.state.Phase == "voting" && active.state.Team == active.you.Team {
+				r.Vote(active.Client, active.state.Turn, "take 1")
+			}
+		}
+		if !away.you.Away || active.you.Away {
+			t.Fatalf("wrong players are away: %+v %+v", away.you, active.you)
+		}
+		if !slices.Equal(active.tally.Online, []int{0, 1, 1}) {
+			t.Errorf("wrong number of players: %v", active.tally.Online)
+		}
+		var by []ChosenBy
+		for _, turn := range m.played() {
+			if turn.Team == 0 {
+				by = append(by, turn.By)
+			}
+		}
+		if len(by) < 4 || by[0] != ByChance || by[1] != ByChance || by[2] != ByBot || by[3] != ByBot {
+			t.Errorf("the moves of a team that is away were chosen by %v", by)
+		}
+		away.wakeUp()
+		time.Sleep(time.Second)
+		read(players...)
+		if away.you.Away || !slices.Equal(active.tally.Online, []int{1, 1, 1}) {
+			t.Errorf("the player didn't come back: %+v %v", away.you, active.tally.Online)
+		}
+	})
+}
+
+func TestOpeningThePageAgainEndsAway(t *testing.T) {
+	inRoom(t, stones{pile: 1000}, testConfig, func(t *testing.T, r *Room, m *memory) {
+		first := join(t, r, "a")
+		for range 200 {
+			time.Sleep(time.Second)
+			first.read()
+		}
+		if !first.you.Away || first.state.Phase != "waiting" {
+			t.Fatalf("the player isn't away: %+v %+v", first.you, first.state)
+		}
+		second := join(t, r, "a")
+		read(first, second)
+		if second.you.Away || second.state.Phase != "voting" || first.state.Phase != "voting" {
+			t.Errorf("the game didn't go on: %+v %+v", second.you, second.state)
+		}
+	})
+}
+
+func TestPausedWhenEverybodyIsAway(t *testing.T) {
+	for _, pile := range []int{4, 1000} { // one of the games ends in the meantime
+		inRoom(t, stones{pile: pile}, testConfig, func(t *testing.T, r *Room, m *memory) {
+			p := join(t, r, "a")
+			for range 1000 {
+				time.Sleep(time.Second)
+				p.read()
+			}
+			if p.state.Phase != "waiting" || !p.you.Away {
+				t.Fatalf("it isn't paused: %+v", p.state)
+			}
+			turns := len(m.played())
+			if turns > 20 {
+				t.Errorf("%v turns without anybody", turns)
+			}
+			p.wakeUp()
+			if p.state.Phase != "voting" || p.you.Away {
+				t.Errorf("it didn't go on: %+v", p.state)
+			}
+		})
+	}
+}
+
+func TestLeavingDoesNotCallTheBot(t *testing.T) {
+	inRoom(t, stones{pile: 1000, bot: true}, testConfig, func(t *testing.T, r *Room, m *memory) {
+		players := joinAll(t, r)
+		time.Sleep(9 * time.Second)
+		r.Leave(players[0].Client)
+		time.Sleep(2 * time.Second)
+		if by := m.played()[0].By; by != ByChance {
+			t.Errorf("chosen by %v", by)
 		}
 	})
 }

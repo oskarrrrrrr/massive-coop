@@ -6,8 +6,12 @@ CREATE TABLE games (
     start      TEXT NOT NULL, -- the first position, as JSON
     started_at INTEGER NOT NULL,
     ended_at   INTEGER,       -- NULL if it's not finished, or never will be
-    winner     INTEGER        -- the number of a team, -1 for a draw
+    winner     INTEGER,       -- the number of a team, -1 for a draw
+    votes      INTEGER,       -- these two are also known at the end
+    players    INTEGER        -- who voted
 );
+
+CREATE INDEX games_with_votes ON games (rules, id) WHERE votes > 0;
 
 CREATE TABLE turns (
     game       INTEGER NOT NULL REFERENCES games,
@@ -20,6 +24,7 @@ CREATE TABLE turns (
     scores     TEXT,             -- of all moves, JSON, NULL if the game doesn't know them
     online     INTEGER NOT NULL, -- players in the team
     votes      INTEGER NOT NULL,
+    tally      TEXT NOT NULL,    -- the votes for each move, JSON
     best_votes INTEGER NOT NULL, -- for one of the best moves
     best_move  INTEGER NOT NULL, -- 1 if the played move is one of the best
     ended_at   INTEGER NOT NULL,
@@ -43,3 +48,13 @@ CREATE TABLE votes (
 ) WITHOUT ROWID;
 
 CREATE INDEX votes_of_player ON votes (player);
+
+-- Sums for the statistics, because counting everything again would take longer and longer.
+-- Only what was played by votes is counted, without the turns of the bot and those when
+-- nobody voted.
+CREATE TABLE totals (
+    rules TEXT NOT NULL,
+    name  TEXT NOT NULL,
+    value REAL NOT NULL,
+    PRIMARY KEY (rules, name)
+) WITHOUT ROWID;
